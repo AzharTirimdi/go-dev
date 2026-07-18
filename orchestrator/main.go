@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 
+	"github.com/AzharTirimdi/backup-orchestrator/common/config"
+	"github.com/AzharTirimdi/backup-orchestrator/common/kafkautil"
+	"github.com/AzharTirimdi/backup-orchestrator/common/models"
 	"github.com/google/uuid"
 	"github.com/segmentio/kafka-go"
 )
@@ -38,15 +42,15 @@ func backupHandler(w http.ResponseWriter, r *http.Request) {
 	jobs[jobID] = state
 	jobsMu.Unlock()
 
-	err := requestWriter.WriteMessages(context.Background(), kafka.Message{
-		Key:   []byte(jobID),
-		Value: []byte(fmt.Sprintf(`{"jobId":"%s"}`, jobID)),
-	})
+	err := kafkautil.PublishJSON(r.Context(), requestWriter, jobID, models.BackupRequested{JobID: jobID})
+
 	if err != nil {
+		slog.Error("failed to publish backup.requested", "jobId", jobID, "error", err)
 		http.Error(w, "failed to start backup job", http.StatusInternalServerError)
 		return
 	}
 
+	slog.Info("backup job started", "jobId", jobID)
 	fmt.Fprintf(w, "backup job started: %s\n", jobID)
 }
 
@@ -59,55 +63,47 @@ func allCompleted(state *JobState) bool {
 	return true
 }
 
-func consumeCompletions() {
-	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers: []string{"kafka:9092"},
-		Topic:   "snapshot.completed",
-		GroupID: "orchestrator-group",
-	})
+func consumeCompletions(cfg config.Config) {
+	reader := kafkautil.NewReader(cfg.KafkaBroker, models.TopicSnapshotCompleted, "orchestrator-group")
 	defer reader.Close()
 
 	for {
 		msg, err := reader.ReadMessage(context.Background())
 		if err != nil {
-			fmt.Println("error reading snapshot.completed:", err)
+			slog.Error("error reading snapshot.completed", "error", err)
 			continue
 		}
 
-		jobID := string(msg.Key)
-		var payload struct {
-			Service string `json:"service"`
-			Status  string `json:"status"`
+		var payload models.SnapshotCompleted
+		if err := json.Unmarshal(msg.Value, &payload); err != nil {
+			slog.Error("failed to unmarshal snapshot.completed", "error", err)
+			continue
 		}
-		json.Unmarshal(msg.Value, &payload)
+		jobID := string(msg.Key)
 
 		jobsMu.Lock()
 		state, exists := jobs[jobID]
 		if exists {
 			state.Services[payload.Service] = "completed"
-			fmt.Printf("orchestrator: job %s - %s completed\n", jobID, payload.Service)
+			slog.Info("service completed", "jobId", jobID, "service", payload.Service)
 			if allCompleted(state) {
-				fmt.Printf("orchestrator: job %s - ALL SERVICES COMPLETED\n", jobID)
+				slog.Info("ALL SERVICES COMPLETED", "jobId", jobID)
 			}
 		} else {
-			fmt.Printf("orchestrator: WARNING - received completion for unknown job %s (service=%s)\n", jobID, payload.Service)
+			slog.Warn("completion for unknown job", "jobId", jobID, "service", payload.Service)
 		}
 		jobsMu.Unlock()
 	}
 }
 
-func consumeFailures() {
-	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers: []string{"kafka:9092"},
-		Topic:   "snapshot.failed",
-		GroupID: "orchestrator-group",
-	})
+func consumeFailures(cfg config.Config) {
+	reader := kafkautil.NewReader(cfg.KafkaBroker, models.TopicSnapshotFailed, "orchestrator-group")
 	defer reader.Close()
 
 	for {
 		msg, err := reader.ReadMessage(context.Background())
 		if err != nil {
-			fmt.Println("error reading snapshot.failed:", err)
+			slog.Error("error reading snapshot.failed", "error", err)
 			continue
 		}
 
@@ -117,28 +113,29 @@ func consumeFailures() {
 		state, exists := jobs[jobID]
 		if exists && !state.Failed {
 			state.Failed = true
-			fmt.Printf("orchestrator: job %s - FAILURE detected, triggering rollback\n", jobID)
-			rollbackWriter.WriteMessages(context.Background(), kafka.Message{
-				Key:   []byte(jobID),
-				Value: []byte(fmt.Sprintf(`{"jobId":"%s"}`, jobID)),
-			})
+			slog.Warn("FAILURE detected, triggering rollback", "jobId", jobID)
+			if err := kafkautil.PublishJSON(context.Background(), rollbackWriter, jobID, models.RollbackTriggered{JobID: jobID}); err != nil {
+				slog.Error("failed to publish rollback.triggered", "jobId", jobID, "error", err)
+			}
 		} else if !exists {
-			fmt.Printf("orchestrator: WARNING - received failure for unknown job %s\n", jobID)
+			slog.Warn("failure for unknown job", "jobId", jobID)
 		}
 		jobsMu.Unlock()
 	}
 }
 
 func main() {
-	requestWriter = &kafka.Writer{Addr: kafka.TCP("kafka:9092"), Topic: "backup.requested"}
-	rollbackWriter = &kafka.Writer{Addr: kafka.TCP("kafka:9092"), Topic: "rollback.triggered"}
+	cfg := config.Load("orchestrator", "9090")
+
+	requestWriter = kafkautil.NewWriter(cfg.KafkaBroker, models.TopicBackupRequested)
+	rollbackWriter = kafkautil.NewWriter(cfg.KafkaBroker, models.TopicRollbackTriggered)
 	defer requestWriter.Close()
 	defer rollbackWriter.Close()
 
-	go consumeCompletions()
-	go consumeFailures()
+	go consumeCompletions(cfg)
+	go consumeFailures(cfg)
 
 	http.HandleFunc("/backup", backupHandler)
-	fmt.Println("orchestrator listening on :9090")
-	http.ListenAndServe(":9090", nil)
+	slog.Info("orchestrator starting", "port", cfg.Port)
+	http.ListenAndServe(":"+cfg.Port, nil)
 }

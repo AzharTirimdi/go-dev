@@ -1,8 +1,9 @@
 FROM golang:1.26-alpine AS builder
 WORKDIR /app
-COPY go.mod go.sum* ./
+COPY common ./common
+COPY files-service ./files-service
+WORKDIR /app/files-service
 RUN go mod download
-COPY main.go ./
 RUN go build -o files-service .
 
 

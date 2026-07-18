@@ -1,8 +1,9 @@
 FROM golang:1.26-alpine AS builder
 WORKDIR /app
-COPY go.mod go.sum ./
+COPY common ./common
+COPY orchestrator ./orchestrator
+WORKDIR /app/orchestrator
 RUN go mod download
-COPY main.go ./
 RUN go build -o orchestrator .
 
 FROM alpine:latest

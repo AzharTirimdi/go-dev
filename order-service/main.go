@@ -2,82 +2,74 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"log/slog"
 	"net/http"
 
-	"github.com/segmentio/kafka-go"
+	"github.com/AzharTirimdi/backup-orchestrator/common/config"
+	"github.com/AzharTirimdi/backup-orchestrator/common/kafkautil"
+	"github.com/AzharTirimdi/backup-orchestrator/common/models"
 )
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
-	fmt.Fprintln(w, "orders-service is healthy")
+	w.Write([]byte("orders-service is healthy"))
 }
 
-func backupHandler(w http.ResponseWriter, r *http.Request) {
-	fmt.Fprintln(w, "orders-service: snapshot taken")
-}
+func consumeBackupRequests(cfg config.Config) {
+	slog.Info("orders-service : backup request consumer goroutine started", "broker", cfg.KafkaBroker)
 
-func consumeBackupRequests() {
-	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers: []string{"kafka:9092"},
-		Topic:   "backup.requested",
-		GroupID: "orders-service-group",
-	})
+	reader := kafkautil.NewReader(cfg.KafkaBroker, models.TopicBackupRequested, "orders-service-group")
 	defer reader.Close()
 
-	writer := &kafka.Writer{
-		Addr:  kafka.TCP("kafka:9092"),
-		Topic: "snapshot.completed",
-	}
+	writer := kafkautil.NewWriter(cfg.KafkaBroker, models.TopicSnapshotCompleted)
 	defer writer.Close()
 
 	for {
 		msg, err := reader.ReadMessage(context.Background())
 		if err != nil {
-			fmt.Println("error reading message:", err)
+			slog.Error("error reading backup.requested", "error", err)
 			continue
 		}
 
 		jobID := string(msg.Key)
-		fmt.Printf("orders-service: received backup request for job %s\n", jobID)
-		fmt.Printf("orders-service: taking snapshot for job %s...\n", jobID)
+		slog.Info("received backup request", "jobId", jobID)
+		slog.Info("taking snapshot", "jobId", jobID)
 
-		err = writer.WriteMessages(context.Background(), kafka.Message{
-			Key:   []byte(jobID),
-			Value: []byte(`{"service":"orders","status":"completed"}`),
-		})
+		payload := models.SnapshotCompleted{JobID: jobID, Service: "orders", Status: "completed"}
+
+		slog.Info("about to publish", "jobId", jobID, "payload", payload)
+
+		err = kafkautil.PublishJSON(context.Background(), writer, jobID, payload)
 		if err != nil {
-			fmt.Println("error publishing snapshot.completed:", err)
+			slog.Error("FAILED to publish snapshot.completed", "jobId", jobID, "error", err)
+		} else {
+			slog.Info("successfully published snapshot.completed", "jobId", jobID)
 		}
 	}
 }
 
-func consumeRollbacks() {
-	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers: []string{"kafka:9092"},
-		Topic:   "rollback.triggered",
-		GroupID: "orders-service-group",
-	})
+func consumeRollbacks(cfg config.Config) {
+	reader := kafkautil.NewReader(cfg.KafkaBroker, models.TopicRollbackTriggered, "orders-service-group")
 	defer reader.Close()
 
 	for {
 		msg, err := reader.ReadMessage(context.Background())
 		if err != nil {
-			fmt.Println("error reading rollback.triggered:", err)
+			slog.Error("error reading rollback.triggered", "error", err)
 			continue
 		}
-
 		jobID := string(msg.Key)
-		fmt.Printf("orders-service: ROLLBACK - undoing snapshot for job %s\n", jobID)
+		slog.Warn("ROLLBACK - undoing snapshot", "jobId", jobID)
 	}
 }
 
 func main() {
+	cfg := config.Load("orders-service", "8081")
+
 	http.HandleFunc("/health", healthHandler)
-	http.HandleFunc("/backup", backupHandler)
 
-	go consumeBackupRequests()
-	go consumeRollbacks()
+	go consumeBackupRequests(cfg)
+	go consumeRollbacks(cfg)
 
-	fmt.Println("orders-service listening on :8081")
-	http.ListenAndServe(":8081", nil)
+	slog.Info("orders-service starting", "port", cfg.Port)
+	http.ListenAndServe(":"+cfg.Port, nil)
 }

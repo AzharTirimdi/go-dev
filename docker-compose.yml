@@ -20,7 +20,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 30s
+      start_period: 40s
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
@@ -29,38 +29,68 @@ services:
       - "8080:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: local
-      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: ${KAFKA_BROKER}
     depends_on:
       - kafka
 
   orchestrator:
-    build: ./orchestrator
+    build:
+      context: .
+      dockerfile: orchestrator/Dockerfile
     ports:
-      - "9090:9090"
+      - "9090:${ORCHESTRATOR_PORT}"
     depends_on:
       kafka:
         condition: service_healthy
 
   orders:
-    build: ./order-service
+    build:
+      context: .
+      dockerfile: order-service/Dockerfile
     ports:
-      - "8081:8081"
+      - "8081:${ORDERS_PORT}"
     depends_on:
       kafka:
         condition: service_healthy
 
   inventory:
-    build: ./inventory-service
+    build:
+      context: .
+      dockerfile: inventory-service/Dockerfile
     ports:
-      - "8082:8082"
+      - "8082:${INVENTORY_PORT}"
     depends_on:
       kafka:
         condition: service_healthy
 
   files:
-    build: ./files-service
+    build:
+      context: .
+      dockerfile: files-service/Dockerfile
     ports:
-      - "8083:8083"
+      - "8083:${FILES_PORT}"
     depends_on:
       kafka:
         condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: backup_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  
+volumes:
+  postgres_data:
+  
+

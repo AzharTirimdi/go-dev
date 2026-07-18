@@ -2,82 +2,71 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"log/slog"
 	"math/rand"
 	"net/http"
 
-	"github.com/segmentio/kafka-go"
+	"github.com/AzharTirimdi/backup-orchestrator/common/config"
+	"github.com/AzharTirimdi/backup-orchestrator/common/kafkautil"
+	"github.com/AzharTirimdi/backup-orchestrator/common/models"
 )
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
-	fmt.Fprintln(w, "inventory-service is healthy")
+	w.Write([]byte("inventory-service is healthy"))
 }
 
-func backupHandler(w http.ResponseWriter, r *http.Request) {
-	fmt.Fprintln(w, "inventory-service: snapshot taken")
-}
+func consumeBackupRequests(cfg config.Config) {
+	slog.Info("inventory-service : backup request consumer goroutine started", "broker", cfg.KafkaBroker)
 
-func consumeBackupRequests() {
-	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers: []string{"kafka:9092"},
-		Topic:   "backup.requested",
-		GroupID: "inventory-service-group",
-	})
+	reader := kafkautil.NewReader(cfg.KafkaBroker, models.TopicBackupRequested, "inventory-service-group")
 	defer reader.Close()
 
-	completedWriter := &kafka.Writer{
-		Addr:  kafka.TCP("kafka:9092"),
-		Topic: "snapshot.completed",
-	}
+	completedWriter := kafkautil.NewWriter(cfg.KafkaBroker, models.TopicSnapshotCompleted)
 	defer completedWriter.Close()
 
-	failedWriter := &kafka.Writer{
-		Addr:  kafka.TCP("kafka:9092"),
-		Topic: "snapshot.failed",
-	}
+	failedWriter := kafkautil.NewWriter(cfg.KafkaBroker, models.TopicSnapshotFailed)
 	defer failedWriter.Close()
 
 	for {
 		msg, err := reader.ReadMessage(context.Background())
 		if err != nil {
-			fmt.Println("error reading message:", err)
+			slog.Error("error reading backup.requested", "error", err)
 			continue
 		}
 
 		jobID := string(msg.Key)
-		fmt.Printf("inventory-service: received backup request for job %s\n", jobID)
-		fmt.Printf("inventory-service: taking snapshot for job %s...\n", jobID)
+		slog.Info("received backup request", "jobId", jobID)
+		slog.Info("taking snapshot", "jobId", jobID)
 
-		// simulate a ~90%% chance of failure
-		if rand.Intn(100) < 90 {
-			fmt.Printf("inventory-service: snapshot FAILED for job %s\n", jobID)
-			err = failedWriter.WriteMessages(context.Background(), kafka.Message{
-				Key:   []byte(jobID),
-				Value: []byte(`{"service":"inventory","status":"failed"}`),
-			})
-			if err != nil {
-				fmt.Println("error publishing snapshot.failed:", err)
+		if rand.Intn(100) < 40 {
+			slog.Warn("snapshot FAILED", "jobId", jobID)
+			payload := models.SnapshotFailed{JobID: jobID, Service: "inventory", Status: "failed", Reason: "simulated failure"}
+			if err := kafkautil.PublishJSON(context.Background(), failedWriter, jobID, payload); err != nil {
+				slog.Error("error publishing snapshot.failed", "jobId", jobID, "error", err)
 			}
 			continue
 		}
 
-		fmt.Printf("inventory-service: snapshot succeeded for job %s\n", jobID)
-		err = completedWriter.WriteMessages(context.Background(), kafka.Message{
-			Key:   []byte(jobID),
-			Value: []byte(`{"service":"inventory","status":"completed"}`),
-		})
+		slog.Info("snapshot succeeded", "jobId", jobID)
+		payload := models.SnapshotCompleted{JobID: jobID, Service: "inventory", Status: "completed"}
+		slog.Info("about to publish", "jobId", jobID, "payload", payload)
+
+		err = kafkautil.PublishJSON(context.Background(), completedWriter, jobID, payload)
 		if err != nil {
-			fmt.Println("error publishing snapshot.completed:", err)
+			slog.Error("FAILED to publish snapshot.completed", "jobId", jobID, "error", err)
+		} else {
+			slog.Info("successfully published snapshot.completed", "jobId", jobID)
 		}
 	}
 }
 
 func main() {
+	cfg := config.Load("inventory-service", "8082")
+
 	http.HandleFunc("/health", healthHandler)
-	http.HandleFunc("/backup", backupHandler)
 
-	go consumeBackupRequests()
+	go consumeBackupRequests(cfg)
 
-	fmt.Println("inventory-service listening on :8082")
-	http.ListenAndServe(":8082", nil)
+	slog.Info("inventory-service starting", "port", cfg.Port)
+	http.ListenAndServe(":"+cfg.Port, nil)
 }
